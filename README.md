@@ -26,6 +26,7 @@ The workflows and actions available:
 - [`notify.yml`](#notifyyml) — post a Slack notification.
 - [`python-build.yml`](#python-buildyml) — build a Python package with `uv`.
 - [`dependabot-auto-merge.yml`](#dependabot-auto-mergeyml) — auto-merge low-risk Dependabot PRs once required checks pass.
+- [`lockfile-refresh.yml`](#lockfile-refreshyml) — close the security alerts that only need a lock file to move.
 - [`docker-smoke`](#docker-smoke) — composite action: build the image, run it, and probe it with the production Host header.
 
 ---
@@ -225,6 +226,66 @@ a called workflow's effective `GITHUB_TOKEN` permissions are capped by the calle
 
 ---
 
+## lockfile-refresh.yml
+
+Closes the security alerts Dependabot leaves open although every parent already accepts the
+fix, so only the lock file has to move. Call it from a scheduled workflow; it opens one pull
+request (`chore/lockfile-refresh`) as the org's policy App and merges it once the required
+checks pass.
+
+A lock file keeps the version of a nested package it first wrote down. Dependabot gives up on
+such a package when the parent in the lock file still asks for the old major, or when the
+package is there several times. The job refreshes the packages that have an alert, and then
+the parents that hold them back, always inside the ranges already declared (`yarn up -R`,
+`uv lock -P`). It reads the lock file the way GitHub does, so it also sees copies that
+`yarn npm audit` leaves out.
+
+It never edits a manifest, never writes `resolutions`, never takes a version younger than 3
+days, and never refreshes a direct dependency for the sake of its child. What a lock file
+cannot fix is listed in the pull request, and in the run's summary when there is none. Any
+error fails the run. The logic and its unit tests are in the
+[`lockfile-refresh`](.github/actions/lockfile-refresh) action.
+
+### Inputs
+
+- **paths**: Directories holding a `yarn.lock` or a `uv.lock`, separated by spaces. Default `.`.
+
+- **auto-merge**: Merge the pull request once the required checks pass. Default `true`. A repo
+  without required checks merges at once. Set it to `false` where a person picks the moment.
+
+### Secrets
+
+- **app-id** / **app-private-key**: Required. The GitHub App that opens and merges the pull
+  request. It needs **Contents** and **Pull requests** (read/write).
+
+### Sample usage
+
+The template with the fleet's schedule is in dependency-policy
+(`templates/lockfile-refresh.yml`).
+
+```yaml
+name: Lock file refresh
+
+on:
+  schedule:
+    - cron: "10 4 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    uses: WeMoveEU/ci-workflows/.github/workflows/lockfile-refresh.yml@v14
+    with:
+      paths: frontend backend
+    secrets:
+      app-id: ${{ secrets.DEPENDABOT_POLICY_APP_ID }}
+      app-private-key: ${{ secrets.DEPENDABOT_POLICY_APP_KEY }}
+```
+
+---
+
 ## docker-smoke
 
 Composite action (`.github/actions/docker-smoke`) that builds the repo's Docker image,
@@ -290,6 +351,7 @@ With a smoke script and a log check (a Next.js frontend in `frontend/`):
 Version tags `v1`–`v13` predate the current scheme and are frozen point releases. The
 floating-major convention (see [`RELEASING.md`](RELEASING.md)) starts at **`v14`**.
 
+- **v14.10** — `lockfile-refresh.yml` and its action: a weekly job that closes the security alerts only a lock file has to move for. Replaces the `pin-override` action, which no repo has called since 2026-10-05.
 - **v14.9.1** — `docker-build.yml`: `cache` input (default `true`). `false` skips the BuildKit layer cache, for callers whose expensive stage reruns on every build; wemove.eu uses it. Existing callers are unaffected.
 - **v14.9** — `docker-build.yml`: BuildKit layer cache in the caller repo's Actions cache (`cache-from`/`cache-to: type=gha`, `mode=max`, scope = image name). A rebuild with an unchanged lockfile reuses the dependency and build stages instead of starting from nothing. No input changes; callers on `@v14` pick it up.
 - **v14.8** — `docker-smoke`: optional `smoke-command` (runs after the probe with `SMOKE_BASE_URL` set; its failure fails the action) and `fail-on-log-pattern` (fails when the container log matches an extended regex). The last 200 lines of the container log are now printed when any step fails, not only the probe. Existing callers are unaffected.

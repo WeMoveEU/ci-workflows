@@ -1,0 +1,99 @@
+name: Lock file refresh
+
+# Reusable workflow. Closes the security alerts Dependabot leaves open although every parent
+# already accepts the fix: only the lock file has to move. The action's header explains why
+# they get stuck and what it may touch.
+#
+# Call it from a repo's own scheduled workflow (dependency-policy,
+# templates/lockfile-refresh.yml). It opens one pull request, chore/lockfile-refresh, and
+# updates that same one on every run.
+
+on:
+  workflow_call:
+    inputs:
+      paths:
+        description: Directories holding a yarn.lock or a uv.lock, separated by spaces.
+        type: string
+        default: "."
+      auto-merge:
+        description: >-
+          Merge the pull request once the required checks pass. A repo without required
+          checks merges at once. false where a person picks the moment (tier 3).
+        type: boolean
+        default: true
+    secrets:
+      app-id:
+        description: App ID of the GitHub App that opens and merges the pull request.
+        required: true
+      app-private-key:
+        description: Private key (PEM) for the App named by app-id.
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: lockfile-refresh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # The repo's own Yarn, because a lock file embeds a hash of the Yarn version.
+      - run: corepack enable
+      - uses: astral-sh/setup-uv@v10.4.2
+        if: hashFiles('**/uv.lock') != ''
+
+      - name: Refresh the lock files
+        id: refresh
+        uses: WeMoveEU/ci-workflows/.github/actions/lockfile-refresh@v14
+        with:
+          paths: ${{ inputs.paths }}
+
+      # An App, because a pull request opened with GITHUB_TOKEN starts no checks, and a merge
+      # made with it fires no push event, so nothing would deploy.
+      - name: Mint App token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+
+      # Runs every time: with no change to propose it closes the pull request of an earlier
+      # run instead of leaving it open. One pathspec, because `git add` adds nothing at all
+      # when one of several matches no file.
+      - name: Open the pull request
+        id: pr
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ steps.app.outputs.token }}
+          author: dependabot-global-policies[bot] <319052427+dependabot-global-policies[bot]@users.noreply.github.com>
+          committer: dependabot-global-policies[bot] <319052427+dependabot-global-policies[bot]@users.noreply.github.com>
+          branch: chore/lockfile-refresh
+          delete-branch: true
+          add-paths: "*.lock"
+          # The daily brief recognises these by "Dependabot cannot move" in the title.
+          commit-message: "fix(deps): refresh the packages Dependabot cannot move"
+          title: "fix(deps): refresh the packages Dependabot cannot move"
+          body: ${{ steps.refresh.outputs.body }}
+
+      - name: Merge once the required checks pass
+        if: inputs.auto-merge && steps.pr.outputs.pull-request-url != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-url }}
+        # Arming a pull request that is already armed is an error, and GitHub answers with a
+        # transient one now and then.
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if [ "$(gh pr view "$PR" --json autoMergeRequest --jq '.autoMergeRequest != null')" = true ]; then exit 0; fi
+            if gh pr merge "$PR" --auto --squash; then exit 0; fi
+            echo "attempt $attempt: could not arm auto-merge, trying again in 15 s"
+            sleep 15
+          done
+          echo "::error::could not arm auto-merge on $PR"
+          exit 1
