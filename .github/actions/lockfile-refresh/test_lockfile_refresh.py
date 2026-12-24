@@ -81,6 +81,21 @@ def test_a_direct_dependency_is_not_moved_for_its_child(tmp_path):
     assert lock.now() == {"tar": "7", "app": "1"}
 
 
+def test_a_package_the_manifest_names_is_left_to_dependabot(tmp_path):
+    # A repo may have told Dependabot to leave it alone, as sentiment-analysis does with next-auth.
+    lock = Fake(tmp_path, {"a": "1", "b": "1"}, {"a": ["ours"]}, {"a": ("2", {}), "b": ("2", {})},
+                {("a", "1"): "high", ("b", "1"): "high"})
+    assert lr.refresh(lock) == lr.Result(["- `b` 1 → 2 (closes 1 high)"],
+                                         ["- `a` 1 [high] — named in fake.json, so Dependabot updates it"])
+    assert lock.now() == {"a": "1", "b": "2"}
+
+
+def test_nothing_runs_when_every_alert_is_dependabots(tmp_path):
+    lock = Fake(tmp_path, {"a": "1"}, {"a": ["ours"]}, {}, {("a", "1"): "high"})
+    lock._run = None                       # calling it would raise
+    assert lr.refresh(lock).moved == []
+
+
 def test_nothing_moves_when_nothing_closes(tmp_path):
     lock = Fake(tmp_path, {"a": "1", "b": "1"}, {"a": ["b"]}, {"a": ("2", {}), "b": ("2", {})},
                 {("a", "1"): "high", ("a", "2"): "high"})
@@ -94,7 +109,7 @@ def test_a_worse_alert_is_not_the_price_of_two_small_ones(tmp_path):
 
 
 def test_one_refused_package_does_not_hold_the_others(tmp_path):
-    lock = Fake(tmp_path, {"a": "1", "b": "1"}, {"a": ["ours"], "b": ["ours"]}, {"a": ("2", {}), "b": ("2", {})},
+    lock = Fake(tmp_path, {"a": "1", "b": "1"}, {}, {"a": ("2", {}), "b": ("2", {})},
                 {("a", "1"): "high", ("b", "1"): "medium"}, refuses=["b"])
     assert lr.refresh(lock) == lr.Result(["- `a` 1 → 2 (closes 1 high)"], ["- `b` 1 [medium] — too young"])
 
@@ -206,6 +221,25 @@ def test_npm_is_asked_about_one_copy_at_a_time(yarn, monkeypatch):
     assert sorted(body["tar"] for body in asked) == [["7.5.22"], ["8.1.10"]]
 
 
+@pytest.mark.parametrize("ours_moves", [False, True])
+def test_a_nested_copy_moves_only_while_ours_stays(yarn, monkeypatch, ours_moves):
+    # `yarn up -R tar` resolves every copy again, the one package.json names included.
+    def up(lock, command):
+        text = YARN_LOCK.replace("7.5.22", "7.5.24")
+        lock.lock.write_text(text.replace("8.1.10", "8.1.12") if ours_moves else text)
+        return True
+
+    def audit(lock):
+        return {Advisory("tar", "GHSA-x", "", "high"): {"7.5.22"}} if ("tar", "7.5.22") in lock.tree() else {}
+
+    monkeypatch.setattr(lr.Yarn, "_run", up)
+    monkeypatch.setattr(lr.Yarn, "audit", audit)
+    assert lr.refresh(yarn) == (
+        lr.Result(left=["- `tar` 7.5.22 [high] — a refresh would also move the copy package.json names"])
+        if ours_moves else lr.Result(["- `tar` 7.5.22, 8.1.10 → 7.5.24, 8.1.10 (closes 1 high)"]))
+    assert ("tar", "8.1.10") in yarn.tree()
+
+
 # ------------------------------------------------------------------ uv.lock
 
 UV_LOCK = """\
@@ -284,6 +318,31 @@ def test_uv_goes_to_the_newest_release_it_may_take(uv, monkeypatch):
 
 def test_below_one_a_minor_is_its_own_line():
     assert lr.line_of("0.4.9") == (0, 4) and lr.line_of("1.4.9") == (1,) and lr.line_of("2.0rc1") == ()
+
+
+# ------------------------------------------------------------------ a manifest that overrides a parent
+
+@pytest.mark.parametrize("lock, text, manifest, setting", [
+    ("yarn.lock", YARN_LOCK, "package.json", '{"resolutions": {"tar": "^8.0.2"}}'),
+    ("yarn.lock", YARN_LOCK, "package.json", '{"overrides": {"tar": "^8.0.2"}}'),
+    ("uv.lock", UV_LOCK, "pyproject.toml", '[tool.uv]\noverride-dependencies = ["filelock>=5"]\n'),
+])
+def test_an_override_stops_the_run_before_anything_moves(tmp_path, monkeypatch, lock, text, manifest, setting):
+    clean, forced = tmp_path / "clean", tmp_path / "forced"
+    for folder, settings in ((clean, "{}"), (forced, setting)):
+        folder.mkdir()
+        (folder / lock).write_text(text)
+        (folder / manifest).write_text(settings if folder == forced or manifest == "package.json" else "")
+    monkeypatch.setattr("sys.argv", ["lockfile_refresh.py", "--paths", f"{clean} {forced}"])
+    monkeypatch.setattr(lr, "refresh", None)          # calling it would raise
+    with pytest.raises(SystemExit, match=f"::error::{forced / manifest} has `(resolutions|overrides|override-)"):
+        lr.main()
+
+
+def test_a_minimum_or_an_empty_block_overrides_nothing(yarn, uv):
+    yarn._manifest = b'{"resolutions": {}}'
+    uv._manifest = b'[tool.uv]\nconstraint-dependencies = ["urllib3>=2.7"]\n'
+    assert yarn.overrides() == uv.overrides() == []
 
 
 # ------------------------------------------------------------------ the pull request text

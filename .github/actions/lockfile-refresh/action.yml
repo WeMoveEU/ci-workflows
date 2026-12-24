@@ -3,7 +3,8 @@ description: >-
   Closes the security alerts that only need a lock file to move. Refreshes the packages with
   an alert, and the parents that hold them back, inside the ranges already declared
   (`yarn up -R`, `uv lock -P`). Never edits a manifest, never writes `resolutions`, never
-  takes a version younger than 3 days. Fails when it cannot tell what is open.
+  moves a package the manifest names, never takes a version younger than 3 days. Fails when
+  it cannot tell what is open, and when a manifest overrides a parent (`resolutions`).
 
 inputs:
   paths:

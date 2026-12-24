@@ -14,8 +14,8 @@ lock files had frozen).
 WHAT IT DOES, for each lock file
 --------------------------------
   1. Ask the advisory database about every version in it. Nothing found: done.
-  2. Refresh the packages it names. Every copy moves to the newest version its own parent
-     accepts (`yarn up -R`, `uv lock -P`).
+  2. Refresh the packages that have one. Every nested copy moves to the newest version its
+     own parent accepts (`yarn up -R`, `uv lock -P`).
   3. What is still open is held by its parent. Refresh the parents too, up to three levels
      up, for as long as each level closes something. This is what moves node-gyp: Yarn itself
      asks for `node-gyp@latest`, and the lock file freezes the answer.
@@ -25,11 +25,15 @@ WHAT IT NEVER DOES
 ------------------
   * Change package.json or pyproject.toml, or write `resolutions`. If a manifest changes,
     the run fails.
+  * Work on top of a manifest that overrides a parent (`resolutions`, npm's `overrides`, uv's
+    `override-dependencies`). The run fails and names the file. wemove.eu had two such blocks
+    in December 2026, while the text this script writes said there were none.
   * Leave a declared range. A new major arrives only when the parent's own range asks for it.
     On the Python side a package stays on its own line as well: 1.x stays 1.x.
   * Take a version published in the last 3 days.
-  * Refresh a direct dependency because it sits above a vulnerable package. Dependabot
-    updates those.
+  * Move a package our own manifest names, whether it has the alert or sits above one that
+    does. Dependabot updates those, and a repo may have told it not to. A copy of the same
+    package inside another one can still move, as long as ours stays where it is.
 
 Every error fails the run. A database that cannot be reached must not read as clean.
 
@@ -142,11 +146,16 @@ class LockFile:
         self.lock, self.manifest = root / self.lock_name, root / self.manifest_name
         self._lock, self._manifest = self.lock.read_bytes(), self.manifest.read_bytes()
         self.original = self.tree()
-        self._tried: dict[frozenset[str], tuple[bytes, Open | None]] = {}
+        self.why = ""     # why the last attempt was refused
+        self._tried: dict[frozenset[str], tuple[bytes, Open | None, str]] = {}
 
     @classmethod
     def is_in(cls, root: Path) -> bool:
         return (root / cls.lock_name).is_file() and (root / cls.manifest_name).is_file()
+
+    def overrides(self) -> list[str]:
+        """The settings in the manifest that force a version past what a parent asks for."""
+        raise NotImplementedError
 
     def tree(self) -> dict[Package, set[Package]]:
         """Every registry package in the lock file, with the packages that require it."""
@@ -163,14 +172,17 @@ class LockFile:
     def attempt(self, names: set[str]) -> Open | None:
         """Refresh `names`, always starting from the original lock file, and leave the result
         on disk. No names means the original. Returns what is still open, or None when the
-        tool finds no version it may take. The same names only ever run once."""
+        tool finds no version it may take or a package our manifest names would move; `why`
+        says which. The same names only ever run once."""
         key = frozenset(names)
         if key not in self._tried:
             self.lock.write_bytes(self._lock)
             command = self.command(names) if names else []
-            refused = bool(command) and not self._run(command)
-            self._tried[key] = (self._lock, None) if refused else (self.lock.read_bytes(), self.audit())
-        lock, open_ = self._tried[key]
+            why = "" if not command or self._run(command) else self.refusal_reason
+            if not why and ours(self.tree()) != ours(self.original):
+                why = f"a refresh would also move the copy {self.manifest_name} names"
+            self._tried[key] = (self._lock, None, why) if why else (self.lock.read_bytes(), self.audit(), "")
+        lock, open_, self.why = self._tried[key]
         self.lock.write_bytes(lock)
         return open_
 
@@ -198,6 +210,10 @@ class Yarn(LockFile):
     lock_name, manifest_name = "yarn.lock", "package.json"
     refusal = "are quarantined"
     refusal_reason = f"the versions that fit are younger than {AGE_GATE_DAYS} days"
+
+    def overrides(self) -> list[str]:
+        manifest = json.loads(self._manifest)
+        return [key for key in ("resolutions", "overrides") if manifest.get(key)]
 
     def tree(self) -> dict[Package, set[Package]]:
         by_key: dict[str, Package] = {}
@@ -246,6 +262,11 @@ class Uv(LockFile):
     lock_name, manifest_name = "uv.lock", "pyproject.toml"
     refusal = "No solution found"
     refusal_reason = "the packages around it do not accept a newer version"
+
+    def overrides(self) -> list[str]:
+        # `constraint-dependencies` is not one: it narrows what a parent asks for, never widens it.
+        settings = tomllib.loads(self._manifest.decode()).get("tool", {}).get("uv", {})
+        return ["override-dependencies"] if settings.get("override-dependencies") else []
 
     def tree(self) -> dict[Package, set[Package]]:
         packages = tomllib.loads(self.lock.read_text())["package"]
@@ -309,12 +330,14 @@ class Result:
 
 def refresh(lock: LockFile) -> Result:
     before = lock.attempt(set())
-    if not before:
-        return Result()
-    refused: set[str] = set()
-    names, after = widest(lock, {a.pkg for a in before}, refused)
+    refused: dict[str, str] = {}
+    mine = ours(lock.original)
+    names = {a.pkg for a, copies in before.items() if any((a.pkg, v) not in mine for v in copies)}
+    if not names:
+        return Result(left=left_lines(lock, before, refused))
+    names, after = widest(lock, names, refused)
     for _ in range(MAX_LEVELS):
-        above = parents(lock, after) - names - refused
+        above = parents(lock, after) - names - refused.keys()
         if not above:
             break
         wider, trial = widest(lock, names | above, refused)
@@ -337,24 +360,29 @@ def refresh(lock: LockFile) -> Result:
     return Result(moved_lines(lock, names, before, after), left_lines(lock, after, refused))
 
 
-def widest(lock: LockFile, names: set[str], refused: set[str]) -> tuple[set[str], Open]:
-    """Refresh as many of `names` as the tool accepts. One it refuses even alone stays put and
-    is added to `refused`."""
+def widest(lock: LockFile, names: set[str], refused: dict[str, str]) -> tuple[set[str], Open]:
+    """Refresh as many of `names` as may move. One that is refused even alone stays put and is
+    added to `refused`, with the reason."""
     open_ = lock.attempt(names)
     if open_ is None:
-        refused.update({n for n in names if lock.attempt({n}) is None})
-        names = names - refused
+        refused.update({n: lock.why for n in sorted(names) if lock.attempt({n}) is None})
+        names = names - refused.keys()
         open_ = lock.attempt(names)
         if open_ is None:
             fail(f"{lock.lock}: {', '.join(sorted(names))} can be refreshed alone but not together")
     return names, open_
 
 
+def ours(tree: dict[Package, set[Package]]) -> set[Package]:
+    """The copies our own manifest names. Dependabot updates those, this job never does."""
+    return {package for package, who in tree.items() if OURS in who}
+
+
 def parents(lock: LockFile, open_: Open) -> set[str]:
     """The packages that hold what is still open, without the ones our own manifest names."""
     tree = lock.tree()
     holders = {name for a, copies in open_.items() for v in copies for name, _ in tree[a.pkg, v]}
-    return holders - {name for (name, _), who in tree.items() if OURS in who} - {OURS[0]}
+    return holders - {name for name, _ in ours(tree)} - {OURS[0]}
 
 
 def versions(tree: dict[Package, set[Package]], name: str) -> list[str]:
@@ -386,15 +414,15 @@ def moved_lines(lock: LockFile, names: set[str], before: Open, after: Open) -> l
     return out
 
 
-def left_lines(lock: LockFile, open_: Open, refused: set[str]) -> list[str]:
+def left_lines(lock: LockFile, open_: Open, refused: dict[str, str]) -> list[str]:
     """One line per package, severity and reason, worst first."""
     tree, rows = lock.tree(), Counter()
     for a, copies in open_.items():
         holders = sorted({h for v in copies for h in tree[a.pkg, v]})
-        if a.pkg in refused:
-            why = lock.refusal_reason
-        elif OURS in holders:
-            why = f"named in {lock.manifest_name}, and the fix is outside its range"
+        if OURS in holders:
+            why = f"named in {lock.manifest_name}, so Dependabot updates it"
+        elif a.pkg in refused:
+            why = refused[a.pkg]
         else:
             why = "required by " + (", ".join(" ".join(h) for h in holders[:3]) or "nothing")
             why += f" and {len(holders) - 3} more" if len(holders) > 3 else ""
@@ -415,8 +443,8 @@ def render(results: dict[str, Result]) -> str:
             out += [f"### {where}", "", *result.moved, ""]
     out += ["### Left for a human", ""]
     if any(r.left for r in results.values()):
-        out += ["A lock file cannot close these: the parent still asks for the vulnerable version, or the fix "
-                "is a new major.", ""]
+        out += ["This job cannot close these: the parent still asks for the vulnerable version, the fix is a "
+                "new major, or the manifest names the package, and then it is Dependabot's to update.", ""]
     else:
         out += ["Nothing.", ""]
     for where, result in results.items():
@@ -434,15 +462,18 @@ def write(variable: str, text: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Refresh lock files to close security alerts.")
     ap.add_argument("--paths", default=".", help="directories holding a lock file, separated by spaces")
-    results: dict[str, Result] = {}
+    locks: dict[str, LockFile] = {}
     for path in ap.parse_args().paths.split():
         kinds = [kind for kind in (Yarn, Uv) if kind.is_in(Path(path))]
         if not kinds:
             fail(f"{path}: no yarn.lock with a package.json, no uv.lock with a pyproject.toml")
         for kind in kinds:
-            where = os.path.normpath(os.path.join(path, kind.lock_name))
-            results[where] = refresh(kind(Path(path)))
-    body = render(results)
+            locks[os.path.normpath(os.path.join(path, kind.lock_name))] = kind(Path(path))
+    forced = [f"{lock.manifest} has `{key}`" for lock in locks.values() for key in lock.overrides()]
+    if forced:
+        fail(f"{', '.join(forced)}. That forces a version past what a parent asks for, which dependency-policy "
+             "does not allow. Remove it and resolve the lock file again. Nothing was refreshed.")
+    body = render({where: refresh(lock) for where, lock in locks.items()})
     print(body)
     write("GITHUB_STEP_SUMMARY", body + "\n")
     write("GITHUB_OUTPUT", f"body<<__BODY__\n{body}\n__BODY__\n")
