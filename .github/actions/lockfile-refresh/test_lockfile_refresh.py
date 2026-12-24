@@ -13,12 +13,13 @@ from lockfile_refresh import OURS, Advisory
 
 class Fake(lr.LockFile):
     """A lock file in JSON, {name: version}. `moves` says where a refreshed package goes and
-    which version of its parent that takes, `vulnerable` which versions have an advisory."""
+    which version of its parent that takes, `vulnerable` which versions have an advisory, and
+    `refuses` which packages, alone or together, the tool will not refresh."""
 
     lock_name, manifest_name, refusal_reason = "fake.lock", "fake.json", "too young"
 
     def __init__(self, root, lock, requires, moves, vulnerable, refuses=()):
-        self.requires, self.moves, self.vulnerable, self.refuses = requires, moves, vulnerable, set(refuses)
+        self.requires, self.moves, self.vulnerable, self.refuses = requires, moves, vulnerable, refuses
         (root / "fake.lock").write_text(json.dumps(lock))
         (root / "fake.json").write_text("{}")
         super().__init__(root)
@@ -39,7 +40,7 @@ class Fake(lr.LockFile):
         return sorted(names)
 
     def _run(self, names):
-        if self.refuses & set(names):
+        if any(refused <= set(names) for refused in self.refuses):
             return False
         lock = self.now()
         for _ in names:                    # a parent may have to move before its child can
@@ -110,8 +111,22 @@ def test_a_worse_alert_is_not_the_price_of_two_small_ones(tmp_path):
 
 def test_one_refused_package_does_not_hold_the_others(tmp_path):
     lock = Fake(tmp_path, {"a": "1", "b": "1"}, {}, {"a": ("2", {}), "b": ("2", {})},
-                {("a", "1"): "high", ("b", "1"): "medium"}, refuses=["b"])
+                {("a", "1"): "high", ("b", "1"): "medium"}, refuses=[{"b"}])
     assert lr.refresh(lock) == lr.Result(["- `a` 1 → 2 (closes 1 high)"], ["- `b` 1 [medium] — too young"])
+
+
+def test_two_that_only_move_apart_cost_one_of_them_not_the_run(tmp_path):
+    lock = Fake(tmp_path, {"a": "1", "b": "1"}, {}, {"a": ("2", {}), "b": ("2", {})},
+                {("a", "1"): "high", ("b", "1"): "high"}, refuses=[{"a", "b"}])
+    assert lr.refresh(lock) == lr.Result(["- `a` 1 → 2 (closes 1 high)"], ["- `b` 1 [high] — too young"])
+
+
+def test_a_parent_that_may_not_move_does_not_undo_what_already_did(tmp_path):
+    lock = Fake(tmp_path, {"a": "1", "tar": "7", "node-gyp": "12"}, {"tar": ["node-gyp"]},
+                {"a": ("2", {}), "tar": ("8", {"node-gyp": "13"}), "node-gyp": ("13", {})},
+                {("a", "1"): "high", ("tar", "7"): "high"}, refuses=[{"tar", "node-gyp"}])
+    assert lr.refresh(lock) == lr.Result(["- `a` 1 → 2 (closes 1 high)"],
+                                         ["- `tar` 7 [high] — required by node-gyp 12"])
 
 
 # ------------------------------------------------------------------ running the tool
@@ -354,6 +369,14 @@ def test_the_text_the_daily_brief_reads():
     above, below = body.split("### Left for a human")
     assert "\n- `tar` 7.5.22 → 8.1.10 (closes 22 high, 1 medium)\n" in above
     assert "\n- `parse5` 7.3.0 [high] — required by cheerio 1.2.0\n" in below
+
+
+@pytest.mark.parametrize("refused, why", [({}, "required by @scope/parent 1.2.0"), ({"tar": "too young"}, "too young")])
+def test_our_copy_and_a_nested_one_each_say_what_they_wait_for(yarn, refused, why):
+    open_ = {Advisory("tar", "GHSA-x", "", "high"): {"7.5.22", "8.1.10"}}
+    assert lr.left_lines(yarn, open_, refused) == [
+        f"- `tar` 7.5.22 [high] — {why}",
+        "- `tar` 8.1.10 [high] — named in package.json, so Dependabot updates it"]
 
 
 def test_a_week_with_nothing_to_do_says_so():

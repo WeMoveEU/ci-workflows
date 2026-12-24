@@ -335,12 +335,12 @@ def refresh(lock: LockFile) -> Result:
     names = {a.pkg for a, copies in before.items() if any((a.pkg, v) not in mine for v in copies)}
     if not names:
         return Result(left=left_lines(lock, before, refused))
-    names, after = widest(lock, names, refused)
+    names, after = widest(lock, set(), names, refused)
     for _ in range(MAX_LEVELS):
         above = parents(lock, after) - names - refused.keys()
         if not above:
             break
-        wider, trial = widest(lock, names | above, refused)
+        wider, trial = widest(lock, names, above, refused)
         if score(trial) >= score(after):
             break
         names, after = wider, trial
@@ -360,17 +360,18 @@ def refresh(lock: LockFile) -> Result:
     return Result(moved_lines(lock, names, before, after), left_lines(lock, after, refused))
 
 
-def widest(lock: LockFile, names: set[str], refused: dict[str, str]) -> tuple[set[str], Open]:
-    """Refresh as many of `names` as may move. One that is refused even alone stays put and is
-    added to `refused`, with the reason."""
-    open_ = lock.attempt(names)
-    if open_ is None:
-        refused.update({n: lock.why for n in sorted(names) if lock.attempt({n}) is None})
-        names = names - refused.keys()
-        open_ = lock.attempt(names)
-        if open_ is None:
-            fail(f"{lock.lock}: {', '.join(sorted(names))} can be refreshed alone but not together")
-    return names, open_
+def widest(lock: LockFile, names: set[str], more: set[str], refused: dict[str, str]) -> tuple[set[str], Open]:
+    """Refresh `names`, which may move together, and as many of `more` as may move with them. One
+    that may not stays put and is added to `refused`, with the reason."""
+    if lock.attempt(names | more) is not None:
+        names = names | more
+    else:
+        for name in sorted(more):
+            if lock.attempt(names | {name}) is None:
+                refused[name] = lock.why
+            else:
+                names = names | {name}
+    return names, lock.attempt(names)
 
 
 def ours(tree: dict[Package, set[Package]]) -> set[Package]:
@@ -417,16 +418,19 @@ def moved_lines(lock: LockFile, names: set[str], before: Open, after: Open) -> l
 def left_lines(lock: LockFile, open_: Open, refused: dict[str, str]) -> list[str]:
     """One line per package, severity and reason, worst first."""
     tree, rows = lock.tree(), Counter()
-    for a, copies in open_.items():
-        holders = sorted({h for v in copies for h in tree[a.pkg, v]})
-        if OURS in holders:
-            why = f"named in {lock.manifest_name}, so Dependabot updates it"
-        elif a.pkg in refused:
-            why = refused[a.pkg]
-        else:
-            why = "required by " + (", ".join(" ".join(h) for h in holders[:3]) or "nothing")
-            why += f" and {len(holders) - 3} more" if len(holders) > 3 else ""
-        rows[SEVERITIES.index(a.severity), a.pkg, ", ".join(sorted(copies, key=parse)), why] += 1
+    for a, all_copies in open_.items():
+        # The copy our manifest names and one inside another package have different ways out.
+        named = {v for v in all_copies if OURS in tree[a.pkg, v]}
+        for copies in filter(None, (named, all_copies - named)):
+            holders = sorted({h for v in copies for h in tree[a.pkg, v]})
+            if copies is named:
+                why = f"named in {lock.manifest_name}, so Dependabot updates it"
+            elif a.pkg in refused:
+                why = refused[a.pkg]
+            else:
+                why = "required by " + (", ".join(" ".join(h) for h in holders[:3]) or "nothing")
+                why += f" and {len(holders) - 3} more" if len(holders) > 3 else ""
+            rows[SEVERITIES.index(a.severity), a.pkg, ", ".join(sorted(copies, key=parse)), why] += 1
     return [f"- `{pkg}` {copies} [{SEVERITIES[rank]}] — {why}" + (f" ({count} alerts)" if count > 1 else "")
             for (rank, pkg, copies, why), count in sorted(rows.items())]
 
