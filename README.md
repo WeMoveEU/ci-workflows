@@ -241,17 +241,21 @@ the parents that hold them back, always inside the ranges already declared (`yar
 `yarn npm audit` leaves out.
 
 It never edits a manifest, never writes `resolutions`, never takes a version younger than 3
-days, and never refreshes a direct dependency for the sake of its child. What a lock file
+days, and never moves a package the manifest names, because Dependabot updates those. What it
 cannot fix is listed in the pull request, and in the run's summary when there is none. Any
 error fails the run. The logic and its unit tests are in the
 [`lockfile-refresh`](.github/actions/lockfile-refresh) action.
+
+It also stops when a manifest overrides a parent: `resolutions`, npm's `overrides`, or uv's
+`override-dependencies`. The error names the file. Remove the block and resolve the lock file
+again. uv's `constraint-dependencies` is fine, because it cannot go past what a parent accepts.
 
 ### Inputs
 
 - **paths**: Directories holding a `yarn.lock` or a `uv.lock`, separated by spaces. Default `.`.
 
 - **auto-merge**: Merge the pull request once the required checks pass. Default `true`. A repo
-  without required checks merges at once. Set it to `false` where a person picks the moment.
+  without required checks merges at once. `false` leaves the pull request open.
 
 ### Secrets
 
@@ -261,7 +265,7 @@ error fails the run. The logic and its unit tests are in the
 ### Sample usage
 
 The template with the fleet's schedule is in dependency-policy
-(`templates/lockfile-refresh.yml`).
+(`templates/lockfile-refresh.yml`). It is for tiers 1 and 2; tier 3 never gets this job.
 
 ```yaml
 name: Lock file refresh
@@ -351,6 +355,7 @@ With a smoke script and a log check (a Next.js frontend in `frontend/`):
 Version tags `v1`–`v13` predate the current scheme and are frozen point releases. The
 floating-major convention (see [`RELEASING.md`](RELEASING.md)) starts at **`v14`**.
 
+- **v14.10.1** — `lockfile-refresh`: the run stops when a manifest overrides a parent (`resolutions`, npm's `overrides`, uv's `override-dependencies`), and a package the manifest names is left to Dependabot. A copy of that package inside another one still moves, as long as the named one stays where it is.
 - **v14.10** — `lockfile-refresh.yml` and its action: a weekly job that closes the security alerts only a lock file has to move for. Replaces the `pin-override` action, which no repo has called since 2026-10-05.
 - **v14.9.1** — `docker-build.yml`: `cache` input (default `true`). `false` skips the BuildKit layer cache, for callers whose expensive stage reruns on every build; wemove.eu uses it. Existing callers are unaffected.
 - **v14.9** — `docker-build.yml`: BuildKit layer cache in the caller repo's Actions cache (`cache-from`/`cache-to: type=gha`, `mode=max`, scope = image name). A rebuild with an unchanged lockfile reuses the dependency and build stages instead of starting from nothing. No input changes; callers on `@v14` pick it up.
